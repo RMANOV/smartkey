@@ -286,7 +286,9 @@ def test_language_choice_stale_privacy_and_lifecycle_events_cannot_accept_hidden
         before = len(eng._core.key_calls)
         eng.do_process_key_event(ske.IBus.KEY_Tab, 15, 0)
         assert eng._core.accept_calls == [], transition
-        assert rec.commits == [], transition
+        # A capability change preserves the ordinary typed prefix. Native
+        # Tab hands it over; the previously highlighted BG alternative stays hidden.
+        assert rec.commits == (["draftyt"] if transition == "caps_drop" else []), transition
         if transition == "sensitive":
             assert len(eng._core.key_calls) == before, "privacy stop precedes Core input"
             assert not eng._core.supported

@@ -29,7 +29,7 @@ try:
 
     gi.require_version("IBus", "1.0")
     gi.require_version("GLib", "2.0")
-    from gi.repository import GLib, GObject, IBus  # type: ignore[attr-defined]
+    from gi.repository import GLib, IBus  # type: ignore[attr-defined]
 
     _HAS_IBUS = True
 except (ValueError, ImportError):
@@ -53,6 +53,25 @@ _ENGINE_VERSION = _ENGINE_MODULE._NATIVE_VERSION
 _ENGINE_LICENSE = "GPL-3.0-only"
 _ENGINE_AUTHOR = "SmartKey Contributors"
 _ENGINE_DESCRIPTION = "Predictive text input with ghost text completion"
+
+
+if _HAS_IBUS:
+    class SmartKeyFactory(IBus.Factory):
+        """Pass construct-only focus metadata properties to the new engine."""
+
+        def __init__(self, connection, engine_type=_ENGINE_MODULE.SmartKeyEngine):
+            super().__init__(connection=connection, object_path=IBus.PATH_FACTORY)
+            self._engine_type = engine_type
+            self._next_id = 0
+
+        def do_create_engine(self, engine_name):
+            if engine_name != _ENGINE_NAME:
+                return super().do_create_engine(engine_name)
+            self._next_id += 1
+            return self._engine_type(
+                connection=self.get_connection(), engine_name=engine_name,
+                object_path=f"{_OBJECT_PATH}/{self._next_id}",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +153,7 @@ def main() -> None:
         sys.exit(1)
 
     # Create the engine factory.
-    factory = IBus.Factory.new(bus.get_connection())
-    factory.add_engine(_ENGINE_NAME, GObject.type_from_name("SmartKeyEngine"))
+    factory = SmartKeyFactory(bus.get_connection())
 
     if is_ibus:
         bus.request_name(_BUS_NAME, 0)

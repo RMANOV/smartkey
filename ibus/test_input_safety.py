@@ -1217,19 +1217,22 @@ def test_focus_in_does_not_read_surrounding_text_while_sensitive(monkeypatch):
     # the positive control below this test would pass with the guard deleted.
     monkeypatch.setattr(ske, "_HAS_IBUS", True)
     eng, _rec = build_engine()
-    eng.get_surrounding_text = lambda: ("hunter2", 7)
 
-    # Positive control: an ordinary field DOES pull the surrounding text in.
+    # FocusIn may precede the new field's declaration. Even the previous
+    # ordinary policy cannot authorize an eager read at this point.
+    reads = []
+    eng.get_surrounding_text = lambda: reads.append(True) or ("prior", 5)
     eng.do_set_content_type(PURPOSE_FREE_FORM, HINT_NONE)
-    eng._core.calls.clear()
     eng.do_focus_in()
-    assert "set_surrounding_text" in eng._core.names(), "harness cannot see the read"
+    assert reads == []
+    eng.do_process_key_event(ord("a"), 30, 0)
+    assert reads == [True]
+    assert eng._surrounding_text is None  # the libibus cache was from before focus
 
     eng.do_set_content_type(PURPOSE_PASSWORD, HINT_NONE)
-    eng._core.calls.clear()
     eng.do_focus_in()
-
-    assert "set_surrounding_text" not in eng._core.names()
+    eng.do_process_key_event(ord("a"), 30, 0)
+    assert reads == [True]
     assert eng._surrounding_text is None
 
 
@@ -1381,7 +1384,7 @@ def test_strict_undeclared_mode_is_opt_in_and_inert_when_on(monkeypatch):
         # Ordinary purposes — the engine must stay live in all of them.
         (PURPOSE_FREE_FORM, HINT_NONE, False),
         (PURPOSE_EMAIL, HINT_NONE, False),
-        (PURPOSE_TERMINAL, HINT_NONE, False),
+        (PURPOSE_TERMINAL, HINT_NONE, True),
         # DATE/TIME/DATETIME exist in the installed IBus (11..13); omitting
         # them from the audited set would silently disable date pickers.
         (PURPOSE_DATE, HINT_NONE, False),
@@ -2046,3 +2049,135 @@ def test_native_ibus_protocol_switches_english_bulgarian_english():
         assert eng.do_process_key_event(ske.IBus.KEY_space, 57, 0) is False
     assert rec.commits == [word for word, _codes in words]
     assert native.current_word() == ""
+
+
+def test_terminal_declared_after_focus_bypasses_keys_context_and_trace(monkeypatch):
+    eng, rec = build_engine()
+    eng._trace = FakeTrace(level=2)
+    eng.do_focus_in()
+    eng.do_set_surrounding_text("synthetic-secret", 16, 16)
+    eng.do_set_content_type(PURPOSE_TERMINAL, HINT_NONE)
+    eng._core.calls.clear()
+    eng._trace.events.clear()
+    eng.do_set_surrounding_text("synthetic-password", 18, 18)
+    command = 'podman ps -a; nano ./file_1 && printf "%s" "A!42"'
+    assert not any(_type(eng, command))
+    assert eng._core.calls == []
+    assert eng._trace.events == []
+    assert rec.commits == [] and eng._surrounding_text is None
+
+    eng.do_focus_out()
+    eng.do_focus_in()
+    assert not any(_type(eng, "go"))
+    eng.do_set_content_type(PURPOSE_FREE_FORM, HINT_NONE)
+    eng._core.calls.clear()
+    _type(eng, "a")
+    assert eng._core.key_calls()
+
+
+def test_literal_switch_preedit_survives_focus_without_affecting_secrecy():
+    eng, rec = build_engine(scripts=[[("composing", "pod\x00cast")]])
+    eng.do_set_content_type(PURPOSE_FREE_FORM, HINT_NONE)
+    assert eng.do_process_key_event(ord("d"), 32, 0)
+    assert eng.do_process_key_event(ske.IBus.KEY_Escape, 1, ske._MOD_SUPER)
+    assert rec.commits == ["pod"]
+    assert eng.do_process_key_event(ske.IBus.KEY_Escape, 1, MOD_RELEASE)
+    eng.do_focus_out()
+    eng.do_focus_in()
+    eng._core.calls.clear()
+    eng._trace = FakeTrace()
+    eng.do_set_surrounding_text("private", 7, 7)
+    assert not any(_type(eng, "nano -- 'A1!'"))
+    assert not eng._core.calls and not eng._trace.events
+    eng.do_set_content_type(PURPOSE_PASSWORD, HINT_NONE)
+    eng._set_literal_english(False)  # a panel mode selection cannot open this field
+    eng._core.calls.clear()
+    assert not any(_type(eng, "A1!"))
+    assert not eng._core.calls and rec.commits == ["pod"]
+    eng.do_set_content_type(PURPOSE_FREE_FORM, HINT_NONE)
+    _type(eng, "n")
+    assert eng._core.key_calls()
+
+
+def test_qt_pending_focus_is_literal_and_stale_answers_cannot_enable_terminal(monkeypatch):
+    from ibus import konsole_focus
+
+    callbacks = []
+
+    def probe(callback):
+        callbacks.append(callback)
+        return lambda: None
+
+    monkeypatch.setattr(konsole_focus, "probe_konsole", probe)
+    eng, rec = build_engine()
+    eng.do_focus_in_id("/first", "QIBusInputContext")
+    eng.do_focus_out_id("/first")
+    eng.do_focus_in_id("/second", "QIBusInputContext")
+    callbacks[0](False)  # first window was an ordinary Qt application
+    eng._core.calls.clear()
+    assert not any(_type(eng, "podman"))
+    callbacks[1](True)  # second window is Konsole
+    assert not any(_type(eng, " ps --all"))
+    assert not eng._core.calls and not rec.commits
+    eng.do_focus_out_id("/second")
+    eng.do_focus_in_id("/third", "QIBusInputContext")
+    assert not any(_type(eng, "n"))
+    callbacks[2](False)
+    eng._core.calls.clear()
+    assert not any(_type(eng, "ano "))
+    assert not eng._core.key_calls()
+    _type(eng, "b")
+    assert eng._core.key_calls()
+
+
+def test_qt_lookup_failure_remains_literal_only_for_its_focus(monkeypatch):
+    from ibus import konsole_focus
+
+    monkeypatch.setattr(konsole_focus, "probe_konsole", lambda callback: callback(None))
+    eng, rec = build_engine()
+    eng.do_focus_in_id("/qt", "QIBusInputContext")
+    eng._core.calls.clear()
+    eng.do_set_surrounding_text("synthetic", 9, 9)
+    assert not any(_type(eng, "A!42"))
+    assert not eng._core.calls and not rec.commits
+    eng.do_focus_out_id("/qt")
+    eng.do_focus_in_id("/gtk", "gtk3-im")
+    _type(eng, "a")
+    assert eng._core.key_calls()
+
+
+def test_legacy_focus_reused_path_and_early_toggle(monkeypatch):
+    from ibus import konsole_focus
+
+    callbacks = []
+
+    def probe(callback):
+        callbacks.append(callback)
+        return lambda: None
+
+    monkeypatch.setattr(konsole_focus, "probe_konsole", probe)
+    eng, rec = build_engine()
+    eng._has_session_bus = True
+    eng.do_focus_in()
+    eng.do_focus_out()
+    eng.do_focus_in()
+    callbacks[0](False)
+    eng._core.calls.clear()
+    assert not _type(eng, "x")[0] and not eng._core.calls
+    assert eng.do_process_key_event(ske.IBus.KEY_Escape, 1, ske._MOD_SUPER)
+    assert eng.do_process_key_event(ske.IBus.KEY_Escape, 1, MOD_RELEASE)
+    callbacks[1](False)
+    eng._core.calls.clear()
+    assert not any(_type(eng, "--all /tmp/probe"))
+    assert not eng._core.calls and not rec.commits
+    eng._set_literal_english(False)
+
+
+def test_literal_spelling_is_retired_at_private_transition():
+    eng, rec = build_engine(scripts=[[("composing", "п\x00ред")]])
+    assert eng.do_process_key_event(ord("p"), 25, 0)
+    assert eng._literal_spelling == "p"
+    eng.do_set_content_type(PURPOSE_PASSWORD, HINT_NONE)
+    assert eng._literal_spelling == ""
+    assert not any(_type(eng, "fictional"))
+    assert eng._literal_spelling == "" and not rec.commits

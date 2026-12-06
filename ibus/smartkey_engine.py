@@ -15,6 +15,7 @@ import os
 import time
 from json import JSONDecodeError
 from pathlib import Path
+from weakref import WeakSet
 
 log = logging.getLogger("smartkey")
 
@@ -136,6 +137,7 @@ _PURPOSE_PASSWORD = _ibus_enum_value(
     "InputPurpose", "PASSWORD", "INPUT_PURPOSE_PASSWORD", 8
 )
 _PURPOSE_PIN = _ibus_enum_value("InputPurpose", "PIN", "INPUT_PURPOSE_PIN", 9)
+_PURPOSE_TERMINAL = _ibus_enum_value("InputPurpose", "TERMINAL", "INPUT_PURPOSE_TERMINAL", 10)
 _SENSITIVE_PURPOSES = frozenset({_PURPOSE_PASSWORD, _PURPOSE_PIN})
 # Hints that declare secrecy on their own, with the purpose left at FREE_FORM:
 #   PRIVATE      — "do not store this text" (Wayland ``sensitive_data``),
@@ -504,12 +506,22 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
 
     __gtype_name__ = "SmartKeyEngine"
 
+    # IBus can create multiple engine objects while one daemon owns the user's
+    # input mode. Only the focused engine should update the panel.
+    _instances: WeakSet = WeakSet()
+    _literal_preference = False
+    _literal_english = False
+    _literal_property_key = "smartkey-literal-english"
+
     # -----------------------------------------------------------------------
     # Lifecycle.
     # -----------------------------------------------------------------------
-    def __init__(self) -> None:
+    def __init__(self, **props) -> None:
         if _HAS_IBUS:
-            super().__init__(active_surrounding_text=True)
+            props["active_surrounding_text"] = True
+            if IBus.Engine.find_property("has-focus-id") is not None:
+                props["has_focus_id"] = True
+            super().__init__(**props)
         else:
             super().__init__()
 
@@ -720,6 +732,12 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
                 log.exception("smartkey: calibration collector init failed")
                 self._o1 = None
 
+        self._literal_english = SmartKeyEngine._literal_preference
+        self._instances.add(self)
+        self._has_session_bus = _HAS_IBUS
+        self._focus_path = None
+        self._cancel_konsole_probe = None
+
     # -----------------------------------------------------------------------
     # Corpus loading.
     # -----------------------------------------------------------------------
@@ -834,7 +852,9 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             log.debug("smartkey: failed to refresh surrounding text", exc_info=True)
             return
 
-        if getattr(self, "_native_report_barrier", None) is not None:
+        if (getattr(self, "_awaiting_fresh_surrounding", False)
+                or getattr(self, "_native_report_barrier", None) is not None):
+            # A focus/protection boundary also invalidates the previous cache.
             # The getter requests an update but can return the previous cache.
             # Only a callback may update this native-owned token's report.
             return
@@ -1567,14 +1587,23 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         direct = self._desired_direct_delivery()
         changed = direct != getattr(self, "_direct_delivery", False)
         if changed:
-            # Never carry a word across delivery modes: take down any live
-            # preedit (ghost included) and end the core's word first.
+            # Chromium can withdraw surrounding-text support after the first
+            # key. Transfer the uncommitted prefix to the direct renderer
+            # while the same field owns it. The ghost is never transferred.
+            prefix = ""
+            if (direct and getattr(self, "_preedit_mode", None) == "composing"
+                    and getattr(self, "_preedit_active", False)
+                    and not self._input_bypassed() and not getattr(self, "_awaiting_focus_key", False)):
+                prefix = self._last_composing_typed
             if getattr(self, "_preedit_active", False):
                 self.update_preedit_text(IBus.Text.new_from_string(""), 0, False)
                 self._preedit_active = False
                 self._preedit_mode = None
-            self._direct_trace_drop("mode")
-            self._direct_end_word()
+            if prefix:
+                self._direct_pending = prefix
+            else:
+                self._direct_trace_drop("mode")
+                self._direct_end_word()
         self._direct_delivery = direct
         if changed:
             trace = getattr(self, "_trace", None)
@@ -1682,6 +1711,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         self._direct_clear()
 
     def _direct_clear(self) -> None:
+        self._literal_spelling = ""
         self._direct_word = ""
         self._direct_pending = ""
         self._direct_ghost = ""
@@ -1733,7 +1763,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             and callable(schedule)
             and callable(getattr(self._core, "handoff_preedit_for_delivery", None))
             and getattr(self, "_direct_delivery", False)
-            and not getattr(self, "_sensitive", False)
+            and not self._input_bypassed()
             and self._direct_undelivered()
         ):
             self._direct_idle_source = schedule(idle_ms, self._direct_idle_fire)
@@ -1772,7 +1802,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         self._direct_idle_source = None  # a one-shot source is spent once it runs
         if (
             getattr(self, "_direct_delivery", False)
-            and not getattr(self, "_sensitive", False)
+            and not self._input_bypassed()
             and self._direct_undelivered()
         ):
             emitted = getattr(self, "_direct_emitted", 0)
@@ -2153,7 +2183,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
                     "accept_language_choice",
                 )
             )
-            and not getattr(self, "_sensitive", False)
+            and not self._input_bypassed()
             and (
                 getattr(self, "_declared_ordinary", False)
                 or getattr(self, "_content_type_key", None) is None
@@ -2334,6 +2364,8 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             purpose_key = purpose_value if purpose_known else -1
             hints_key = int(secret_hint) if hints_known else -1
             return True, (purpose_key, hints_key), "unknown"
+        if purpose_value == _PURPOSE_TERMINAL:
+            return True, (purpose_value, int(secret_hint)), "terminal"
         sensitive = secret_hint or purpose_value in _SENSITIVE_PURPOSES
         return (
             sensitive,
@@ -2350,6 +2382,76 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             purpose, hints
         )
         return sensitive, decision_key
+
+    def _input_bypassed(self) -> bool:
+        return (self._literal_english or getattr(self, "_sensitive", False)
+                or getattr(self, "_qt_literal", False) or getattr(self, "_qt_pending_word", False))
+
+    def _publish_literal_property(self) -> None:
+        if not _HAS_IBUS or not callable(getattr(self, "register_properties", None)):
+            return
+        text = IBus.Text.new_from_string
+        prop = IBus.Property.new(
+            self._literal_property_key, IBus.PropType.TOGGLE,
+            text("Literal English (Super+Esc)"), None,
+            text("Pass keys through unchanged. Select the US keyboard layout for English."),
+            True, True,
+            IBus.PropState.CHECKED if self._literal_english else IBus.PropState.UNCHECKED,
+            None,
+        )
+        props = IBus.PropList.new()
+        props.append(prop)
+        self.register_properties(props)
+
+    def _remember_typed_keys(self, keyval: int, state: int, consumed: bool) -> None:
+        # Keep only the spelling of an ordinary, still-composing ASCII word
+        # in RAM, so entering literal English can hand off the actual keys.
+        # The protected routes return before entering the core or this method.
+        if state & _MOD_RELEASE or 0xFFE1 <= keyval <= 0xFFEE:
+            return
+        typed = (getattr(self, "_direct_pending", "") if getattr(self, "_direct_delivery", False)
+                 else self._last_composing_typed if getattr(self, "_preedit_mode", None) == "composing" else "")
+        old = getattr(self, "_literal_spelling", "")
+        self._literal_spelling = ""
+        if consumed and typed and not state & (_MOD_CONTROL | _MOD_ALT | _MOD_SUPER):
+            if keyval == IBus.KEY_BackSpace and len(typed) == len(old) - 1:
+                self._literal_spelling = old[:-1]
+            elif 0x21 <= keyval <= 0x7e and len(typed) == len(old) + 1 and len(typed) <= 256:
+                self._literal_spelling = old + chr(keyval)
+
+    def _set_literal_english(self, enabled: bool, *, same_field: bool = False) -> None:
+        if enabled == self._literal_english:
+            return
+        if enabled and same_field and not self._input_bypassed():
+            # Only the shortcut in the focused field can hand over its typed
+            # prefix. Panel activation may already have moved the input focus.
+            spelling = getattr(self, "_literal_spelling", "")
+            if getattr(self, "_direct_delivery", False):
+                pending = getattr(self, "_direct_pending", "")
+                delivered = getattr(self, "_direct_word", "")
+                if spelling and len(spelling) == len(pending) and len(delivered) < len(pending):
+                    self._direct_apply(delivered + spelling[len(delivered):])
+                else:
+                    self._direct_deliver_pending()
+            elif (getattr(self, "_preedit_active", False)
+                  and self._preedit_mode == "composing" and self._last_composing_typed):
+                self._safe_commit(spelling or self._last_composing_typed)
+        SmartKeyEngine._literal_preference = enabled
+        for engine in {*self._instances, self}:
+            engine._literal_english = enabled
+            if enabled:
+                # After the focused field's handoff, retire all old composing
+                # state without learning or sending anything to another field.
+                was_sensitive = getattr(engine, "_sensitive", False)
+                engine._direct_mode_switch_cancel()
+                engine._switch_sensitivity(was_sensitive)
+                if not was_sensitive and engine._sensitive:
+                    engine._declared_ordinary = True  # retry a refused reset
+        self._publish_literal_property()
+
+    def do_property_activate(self, name: str, state: int) -> None:
+        if name == self._literal_property_key:
+            self._set_literal_english(state == int(IBus.PropState.CHECKED))
 
     def _composition_in_flight(self) -> bool:
         """True while typing in this context may still be unresolved.
@@ -2398,6 +2500,8 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         keystroke.
         """
         self._sensitive = True
+        self._literal_spelling = ""
+        self._awaiting_fresh_surrounding = True
         # The in-flight word is discarded: nothing pending may be replayed into
         # the field, and nothing delivered may be revised by a later word.
         self._direct_trace_drop("sensitive")
@@ -2450,6 +2554,9 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         self._last_composing_typed = ""
         self._active_prediction = None
         self._keys_since_content_type = 0
+        collector = getattr(self, "_o1", None)
+        if collector is not None:
+            collector.on_abandon()
         try:
             self._sync_surrounding_text(None, None)
         except _UNCATCHABLE:
@@ -2547,12 +2654,9 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
           so the stop holds until some other value and then an ordinary one
           have been delivered.
 
-        IBus 1.5.34 does expose a per-context focus API
-        (``focus_in_id(object_path, client)`` / ``focus_out_id(object_path)``,
-        selected by the ``has-focus-id`` GObject property, default False), which
-        would let one engine instance track this per context properly.  Opting
-        in means re-plumbing the focus path of the live IME — far wider than
-        this policy warrants.
+        FocusInId identifies the input toolkit and supplies the focus path.
+        A generic Qt identifier needs separate application metadata. It cannot
+        classify an individual field or replace the sticky declaration.
 
         No chain-up: IBus 1.5.34 exposes no ``content-type`` GObject property,
         and its default ``set_content_type`` vfunc is a no-op, so there is
@@ -2594,6 +2698,8 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         if sensitive != previous_sensitive:
             self._switch_sensitivity(sensitive)
         self._declared_ordinary = declared_ordinary
+        if declared_ordinary and not self._input_bypassed():
+            self._awaiting_focus_key = False
 
         trace = getattr(self, "_trace", None)
         if trace is not None:
@@ -2609,12 +2715,13 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
     def do_set_surrounding_text(
         self, text: object, cursor_pos: int, anchor_pos: int
     ) -> None:
-        if getattr(self, "_sensitive", False):
+        if self._input_bypassed() or getattr(self, "_awaiting_focus_key", False):
             # A sensitive field's contents must never reach the core, the
             # predictor or the trace.
             return
         if _HAS_IBUS:
             IBus.Engine.do_set_surrounding_text(self, text, cursor_pos, anchor_pos)
+        self._awaiting_fresh_surrounding = False
         self._surrounding_report_generation = (
             getattr(self, "_surrounding_report_generation", 0) + 1
         )
@@ -2683,15 +2790,75 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
 
     def do_process_key_event(self, keyval: int, keycode: int, state: int) -> bool:
         """Route one key event; direct delivery adds guards around it."""
+        # Owed release (see do_set_content_type): the latest declaration is
+        # ordinary but the stop is still armed, because its core reset was
+        # refused or the transition guard fired.  That declaration is never
+        # delivered again, so the reset is retried here, on a real key PRESS,
+        # before anything reads the key.  IBus has already dispatched every
+        # declaration it pushed for the focused context: the daemon sends
+        # ContentType before it forwards a key, on the same ordered D-Bus
+        # connection.  _switch_sensitivity keeps the stop armed for the reset
+        # and releases it only if the reset succeeds; the key then goes to the
+        # core like any key in an ordinary field.
+        if (
+            getattr(self, "_sensitive", False)
+            and getattr(self, "_declared_ordinary", False)
+            and not state & _MOD_RELEASE
+            and not self._is_spurious_zero_key_event(keyval, keycode, state)
+        ):
+            self._switch_sensitivity(False)
+            trace = getattr(self, "_trace", None)
+            if not self._sensitive and trace is not None:
+                trace.emit(
+                    "hard_stop", seq=0, transition="released", cause="deferred_reset"
+                )
+
+        # Sensitive field: hard stop BEFORE anything reads the key — no trace, no
+        # surrounding-text read, no core call, and therefore no composing, no
+        # transliteration, no prediction and no learning.  Returning False
+        # hands the untouched key straight back to IBus for the client.
+        if getattr(self, "_sensitive", False):
+            if (
+                getattr(self, "_content_type_key", None) is None
+                and not getattr(self, "_undeclared_bypass_logged", False)
+            ):
+                log.warning(
+                    "input bypassed while waiting for an undeclared content type "
+                    "(structural event; no key content logged)"
+                )
+                self._undeclared_bypass_logged = True
+            return False
+
+        if keyval == IBus.KEY_Escape:
+            if state & _MOD_RELEASE and getattr(self, "_literal_toggle_down", False):
+                self._literal_toggle_down = False
+                return True
+            if state & _MOD_SUPER and not state & _MOD_RELEASE:
+                if state & ~(_MOD_SUPER | 2 | 16):
+                    return False  # other modified Escape chords belong to the desktop
+                if not getattr(self, "_literal_toggle_down", False):
+                    self._literal_toggle_down = True
+                    self._set_literal_english(not self._literal_english, same_field=True)
+                return True
+        if self._literal_english:
+            return False
+        if getattr(self, "_qt_literal", False) or getattr(self, "_qt_pending_word", False):
+            # A focus lookup that completes during typing cannot split a word
+            # between the client and the predictor. Only the boundary is tracked.
+            if not state & _MOD_RELEASE and not (0xFFE1 <= keyval <= 0xFFEE):
+                self._discard_ambiguous_composition()
+                if keyval in (IBus.KEY_space, IBus.KEY_Return, IBus.KEY_Tab, IBus.KEY_Escape):
+                    self._qt_pending_word = False
+                elif getattr(self, "_qt_probe_pending", False):
+                    self._qt_pending_word = True
+            return False
         if (
             getattr(self, "_direct_mode_switch_source", None) is not None
             and not state & _MOD_RELEASE
             and not self._is_spurious_zero_key_event(keyval, keycode, state)
         ):
             self._apply_capabilities()  # a held mode switch lands before this key
-        direct = getattr(self, "_direct_delivery", False) and not getattr(
-            self, "_sensitive", False
-        )
+        direct = getattr(self, "_direct_delivery", False)
         if (
             direct
             and keyval in _DIRECT_PASSTHROUGH_KEYS
@@ -2716,7 +2883,6 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             and keyval != 0xFE03  # ISO_Level3_Shift (AltGr)
             and not 0xFFE1 <= keyval <= 0xFFEE  # pure modifier keyvals
             and not self._direct_event_inert(keyval, keycode)
-            and not (keyval == 0xFF1B and state & _MOD_SUPER)  # core kill switch
         ):
             # The actual editing chord is a boundary. Deliver before the client
             # acts, then retire all token state so edits cannot continue it.
@@ -2759,45 +2925,6 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         engine for layout-agnostic input.  Falls back to the keyval path
         (``handle_key()``) when keycode is unavailable.
         """
-        # Owed release (see do_set_content_type): the latest declaration is
-        # ordinary but the stop is still armed, because its core reset was
-        # refused or the transition guard fired.  That declaration is never
-        # delivered again, so the reset is retried here, on a real key PRESS,
-        # before anything reads the key.  IBus has already dispatched every
-        # declaration it pushed for the focused context: the daemon sends
-        # ContentType before it forwards a key, on the same ordered D-Bus
-        # connection.  _switch_sensitivity keeps the stop armed for the reset
-        # and releases it only if the reset succeeds; the key then goes to the
-        # core like any key in an ordinary field.
-        if (
-            getattr(self, "_sensitive", False)
-            and getattr(self, "_declared_ordinary", False)
-            and not state & _MOD_RELEASE
-            and not self._is_spurious_zero_key_event(keyval, keycode, state)
-        ):
-            self._switch_sensitivity(False)
-            trace = getattr(self, "_trace", None)
-            if not self._sensitive and trace is not None:
-                trace.emit(
-                    "hard_stop", seq=0, transition="released", cause="deferred_reset"
-                )
-
-        # Sensitive field: hard stop BEFORE anything reads the key — no trace, no
-        # surrounding-text read, no core call, and therefore no composing, no
-        # transliteration, no prediction and no learning.  Returning False
-        # hands the untouched key straight back to IBus for the client.
-        if getattr(self, "_sensitive", False):
-            if (
-                getattr(self, "_content_type_key", None) is None
-                and not getattr(self, "_undeclared_bypass_logged", False)
-            ):
-                log.warning(
-                    "input bypassed while waiting for an undeclared content type "
-                    "(structural event; no key content logged)"
-                )
-                self._undeclared_bypass_logged = True
-            return False
-
         # An explicit KDE BG selection bypasses automatic interpretation,
         # prediction, learning and content tracing. Retire any old owned
         # preedit once before forwarding the first ordinary keyboard key.
@@ -2853,6 +2980,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             # IBus returns its latest cached report and requests another update;
             # this is not a synchronous client query. Reconcile only at a key,
             # before capturing any prediction or word-learning attribution.
+            self._awaiting_focus_key = False
             self._refresh_surrounding_text()
             reconcile = getattr(self._core, "reconcile_native_completion_word", None)
             cursor = getattr(self, "_surrounding_cursor_pos", None)
@@ -2943,6 +3071,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             log.debug("actions (keycode): %s", actions)
             self._prepare_native_delivery(actions, native_owned_before, native_word_before)
             result = self._execute_actions(actions)
+            self._remember_typed_keys(keyval, state, result)
             self._finalize_prediction_outcome(
                 keyval, key_release, actions, pending_prediction
             )
@@ -2997,6 +3126,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         log.debug("actions: %s", actions)
         self._prepare_native_delivery(actions, native_owned_before, native_word_before)
         result = self._execute_actions(actions)
+        self._remember_typed_keys(orig_keyval, state, result)
         self._finalize_prediction_outcome(
             keyval, key_release, actions, pending_prediction
         )
@@ -3019,24 +3149,95 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
     # -----------------------------------------------------------------------
     # IBus lifecycle callbacks.
     # -----------------------------------------------------------------------
+    def _cancel_qt_focus_lookup(self) -> None:
+        cancel = getattr(self, "_cancel_konsole_probe", None)
+        if cancel is not None:
+            cancel()
+        self._cancel_konsole_probe = None
+        self._qt_probe_pending = False
+
+    def _discard_ambiguous_composition(self) -> None:
+        if not getattr(self, "_discard_on_ambiguous_input", False):
+            return
+        self._discard_on_ambiguous_input = False
+        self._direct_mode_switch_cancel()
+        was_sensitive = getattr(self, "_sensitive", False)
+        self._switch_sensitivity(was_sensitive)
+        if not was_sensitive and self._sensitive:
+            self._declared_ordinary = True
+
+    def _begin_focus(self, path: str | None, client: str | None) -> None:
+        self._cancel_qt_focus_lookup()
+        token = self._focus_token = object()
+        self._focus_path = path
+        self._qt_literal = client in (None, "", "Qt", "QIBusInputContext")
+        self._qt_pending_word = False
+        self._discard_on_ambiguous_input = self._qt_literal and (
+            self._composition_in_flight() or bool(getattr(self, "_direct_pending", ""))
+        )
+        if self._qt_literal:
+            # The daemon can cache plain FocusIn for this engine name, even
+            # after an engine replacement. Qt also reports only a toolkit ID.
+            self._qt_probe_pending = True
+            try:
+                from ibus.konsole_focus import probe_konsole
+            except ImportError:
+                from konsole_focus import probe_konsole
+
+            def resolved(active: bool | None) -> None:
+                if getattr(self, "_focus_token", None) is token:
+                    self._qt_probe_pending = False
+                    self._qt_literal = active is not False
+                    if self._qt_literal:
+                        self._discard_ambiguous_composition()
+                    else:
+                        self._discard_on_ambiguous_input = False
+                        if not self._input_bypassed():
+                            self._update_language_choice_support()
+
+            self._cancel_konsole_probe = probe_konsole(resolved)
+        self._focus_in_common()
+
+    def do_focus_in_id(self, object_path: str, client: str) -> None:
+        self._begin_focus(object_path, client)
+
+    def do_focus_out_id(self, object_path: str) -> None:
+        if object_path == getattr(self, "_focus_path", None):
+            self.do_focus_out()
+
     def do_focus_in(self) -> None:
+        if getattr(self, "_has_session_bus", False):
+            self._begin_focus(None, None)
+        else:
+            self._focus_in_common()
+
+    def _focus_in_common(self) -> None:
+        self._awaiting_fresh_surrounding = True
+        self._awaiting_focus_key = True
+        self._publish_literal_property()
         if getattr(self, "_direct_refocus_source", None) is not None:
             self._direct_refocus_cancel()  # the editor refocused: the word goes on
         self._clear_native_report_wait(lifecycle=True)
         self._init_kde_layout_observer()
         self._clear_language_choice()
         self._core.focus_gained()
-        if getattr(self, "_sensitive", False):
+        if self._input_bypassed():
             # Never pull a sensitive field's contents into the core.  Nor is
             # an owed release retried here: IBus sends FocusIn BEFORE the new
             # context's ContentType, so the declaration in hand may still be
             # the previous field's.
             return
-        self._refresh_surrounding_text()
+        # FocusIn arrives before ContentType. The first ordinary key will
+        # request current surrounding text once both declarations are settled.
         self._refresh_language_choice_route()
         self._update_language_choice_support()
 
     def do_focus_out(self) -> None:
+        self._literal_spelling = ""
+        self._focus_token = self._focus_path = None
+        self._cancel_qt_focus_lookup()
+        self._awaiting_focus_key = True
+        self._literal_toggle_down = False
         self._clear_native_report_wait(lifecycle=True)
         self._clear_language_choice()
         # The sensitivity declaration deliberately SURVIVES focus-out, because a
@@ -3069,7 +3270,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         #
         # Only the in-flight keystroke counter is a genuinely per-context value.
         self._keys_since_content_type = 0
-        if not getattr(self, "_sensitive", False):
+        if not self._input_bypassed():
             # Under the hard stop the core is never flushed.  focus_lost()
             # commits AND learns the in-flight word, and while the stop is
             # armed that word can only be residue a refused reset left behind:
@@ -3152,6 +3353,9 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
             trace.flush()
 
     def do_destroy(self) -> None:
+        self._focus_token = None
+        self._cancel_qt_focus_lookup()
+        self._instances.discard(self)
         self._direct_idle_cancel()  # never type into a context after destroy
         self._direct_refocus_cancel()
         self._direct_mode_switch_cancel()
