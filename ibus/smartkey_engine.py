@@ -2088,9 +2088,22 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
     def do_set_capabilities(self, caps: int) -> None:
         self._caps = caps
         self._caps_known = True
+        if getattr(self, "_anonymous_focus", False):
+            if not caps & _CAP_SURROUNDING_TEXT:
+                self._anonymous_withdrew_surrounding = True
+            self._client_owns_preedit_blur = self._anonymous_withdrew_surrounding
         if self._direct_mode_switch_held():
             return
         self._apply_capabilities()
+
+    def _update_completion_display(self) -> None:
+        # A browser can commit the full preedit as it leaves the DOM node.
+        # A suggested suffix placed there would become text without acceptance.
+        setter = getattr(self._core, "set_completion_display_supported", None)
+        if callable(setter):
+            setter(bool(getattr(self, "_caps_known", False))
+                   and not getattr(self, "_client_owns_preedit_blur", False)
+                   and not getattr(self, "_direct_delivery", False))
 
     def _apply_capabilities(self) -> None:
         self._direct_mode_switch_cancel()
@@ -2102,9 +2115,7 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         )
         # Startup requires this API. The callable check keeps constructor-free
         # adapter test doubles usable without admitting an older live module.
-        set_display = getattr(self._core, "set_completion_display_supported", None)
-        if callable(set_display):
-            set_display(not self._direct_delivery)
+        self._update_completion_display()
         set_composing = getattr(self._core, "set_composing_rewrite_supported", None)
         if callable(set_composing):
             set_composing(not self._direct_delivery)
@@ -3170,6 +3181,14 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
         self._cancel_qt_focus_lookup()
         token = self._focus_token = object()
         self._focus_path = path
+        self._anonymous_focus = not client
+        self._anonymous_withdrew_surrounding = False
+        # Cached caps are provisional until this focus sends its own report.
+        self._client_owns_preedit_blur = client == "gtk3-im:chrome" or (
+            self._anonymous_focus and getattr(self, "_caps_known", False)
+            and not self._caps & _CAP_SURROUNDING_TEXT
+        )
+        self._update_completion_display()
         self._qt_literal = client in (None, "", "Qt", "QIBusInputContext")
         self._qt_pending_word = False
         self._discard_on_ambiguous_input = self._qt_literal and (
@@ -3285,6 +3304,16 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
                     # like a cleared preedit.
                     self._direct_trace_drop("focus_out")
                     self._direct_end_word()
+            elif getattr(self, "_client_owns_preedit_blur", False):
+                # Chrome finalizes its own composing range on a DOM focus
+                # change. By the time IBus reports FocusOut, CommitText can
+                # already target the next field, including a password field.
+                # Retire the old composition without sending it or learning
+                # a word whose completion the engine cannot confirm.
+                self._preedit_active = False
+                self._switch_sensitivity(False)
+                if self._sensitive:  # Retry a refused reset before the next ordinary key.
+                    self._declared_ordinary = True
             else:
                 actions = self._core.focus_lost()
                 self._execute_actions(actions)

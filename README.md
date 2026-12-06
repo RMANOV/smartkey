@@ -249,6 +249,18 @@ word boundary. Declared password, PIN and private fields always bypass
 SmartKey. For other terminals or web-based consoles that present a generic
 text field, select Literal English before entering commands or credentials.
 
+**Chrome editors on Linux.** In Auto mode, SmartKey keeps English/Bulgarian
+language detection. For Chrome's GTK 3 input context it keeps suggested
+suffixes out of the editable text. An ordinary Tab navigates. A separate
+language-choice menu, if enabled, still accepts a row you explicitly selected.
+Chrome can finalize a visible composition when focus moves or a web app
+recreates the editor. SmartKey discards its copy at that boundary, so an
+unfinished word from the old field cannot be inserted into the next one.
+If an older IBus session omits the client name, SmartKey applies this rule
+when the client reports that it cannot supply surrounding text. An anonymous
+client that consistently reports surrounding-text support follows the ordinary
+editor behavior. Literal English passes each keystroke through immediately.
+
 ---
 
 ## Configuration
