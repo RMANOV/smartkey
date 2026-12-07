@@ -513,6 +513,7 @@ import importlib.util
 import pathlib
 import re
 import sys
+import tomllib
 
 native = pathlib.Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location("smartkey_py", native)
@@ -520,7 +521,9 @@ assert spec and spec.loader
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
-assert module.__version__ == "0.6.2"
+with pathlib.Path("crates/smartkey-py/Cargo.toml").open("rb") as manifest:
+    expected_version = tomllib.load(manifest)["package"]["version"]
+assert module.__version__ == expected_version
 assert module.__build_git_sha__ == "unknown" or re.fullmatch(
     r"[0-9a-f]{40}", module.__build_git_sha__
 )
