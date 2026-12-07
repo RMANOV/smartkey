@@ -231,7 +231,35 @@ panel and an ordinary text field.
 └─────────────────────────┘
 ```
 
-**Kill switch:** `Super+Escape` instantly disables SmartKey, reverts to default IBus engine.
+**Literal English on Linux (IBus).** With the desktop keyboard layout set to US,
+press `Super+Esc` in a regular text field, or check **Literal English** in the
+SmartKey input-method menu. The mode lasts across windows in the running engine.
+Letters, punctuation, shortcuts and surrounding text bypass prediction,
+transliteration and learning. Press the shortcut again in a regular field, or
+uncheck the menu item, to resume automatic English/Bulgarian typing. Switching
+with the shortcut keeps the current typed prefix in the focused field. Text
+already committed stays as shown. The desktop layout controls the characters
+produced by the keyboard.
+
+Terminals that report the IBus `TERMINAL` purpose automatically use literal
+input. On Linux, Qt Konsole windows are also recognized through their own
+window activation metadata when the session bus is available. While the
+focused window is being identified, typing remains literal through the next
+word boundary. Declared password, PIN and private fields always bypass
+SmartKey. For other terminals or web-based consoles that present a generic
+text field, select Literal English before entering commands or credentials.
+
+**Chrome editors on Linux.** In Auto mode, SmartKey keeps English/Bulgarian
+language detection. For Chrome's GTK 3 input context it keeps suggested
+suffixes out of the editable text. An ordinary Tab navigates. A separate
+language-choice menu, if enabled, still accepts a row you explicitly selected.
+Chrome can finalize a visible composition when focus moves or a web app
+recreates the editor. SmartKey discards its copy at that boundary, so an
+unfinished word from the old field cannot be inserted into the next one.
+If an older IBus session omits the client name, SmartKey applies this rule
+when the client reports that it cannot supply surrounding text. An anonymous
+client that consistently reports surrounding-text support follows the ordinary
+editor behavior. Literal English passes each keystroke through immediately.
 
 ---
 

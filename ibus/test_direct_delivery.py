@@ -410,10 +410,12 @@ def test_tab_types_the_word_but_never_an_undisplayed_ghost():
     assert "reset" in eng._core.events
 
 
-def test_super_escape_kill_switch_still_reaches_the_core():
+def test_super_escape_bypasses_the_adapter_before_dispatch_to_the_core():
     eng, _log = build()
-    eng.do_process_key_event(KEYVAL["Escape"], KEYCODE["Escape"], SUPER)
-    assert eng._core.keycodes, "Super+Escape must reach the core's kill switch"
+    assert eng.do_process_key_event(KEYVAL["Escape"], KEYCODE["Escape"], SUPER)
+    assert eng._literal_english
+    assert not eng.do_process_key_event(ord("a"), 30, 0)
+    assert eng._core.keycodes == []
 
 
 # --- sensitive fields ---------------------------------------------------------------
@@ -517,7 +519,7 @@ def test_no_action_runs_after_a_refusal_in_the_same_batch():
 
 # --- delivery-mode transitions -----------------------------------------------------------
 
-def test_switching_to_direct_takes_down_a_live_preedit_and_ends_the_word():
+def test_switching_to_direct_transfers_only_the_typed_prefix():
     steps = [("b", [("composing", "б\x00ързина")], UNLOCKED)]
     eng, log = build(steps, caps=NATIVE_CAPS)
     press(eng, log, "b")
@@ -526,8 +528,10 @@ def test_switching_to_direct_takes_down_a_live_preedit_and_ends_the_word():
     assert eng._direct_delivery is True
     last_preedit = [e for e in log if e[0] == "preedit"][-1]
     assert last_preedit == ("preedit", "", False), "the preedit (and its ghost) is taken down"
-    assert "reset" in eng._core.events
+    assert eng._direct_pending == "б" and not getattr(eng, "_direct_word", "")
     assert commits(log) == []
+    assert press(eng, log, "Escape", SUPER)
+    assert commits(log) == ["b"]
 
 
 def test_switching_back_to_preedit_ends_a_delivered_word():
@@ -722,6 +726,18 @@ def build_timed(steps=(), idle_ms=800, **kw):
     return eng, log, timers
 
 
+def test_transferred_prefix_obeys_idle_timeout_without_another_key():
+    eng, log, timers = build_timed(
+        [("d", [("composing", "d\x00o")], UNLOCKED)],
+        caps=NATIVE_CAPS, handoff=[("hide", ""), ("commit", "d")],
+    )
+    press(eng, log, "d")
+    assert not timers.live
+    eng.do_set_capabilities(CHROME_CAPS)
+    timers.elapse()
+    assert commits(log) == ["d"]
+
+
 def test_a_pause_types_the_undecided_word_and_keeps_it_open():
     eng, log, timers = build_timed([*DO, *AFTER_DO], handoff=HANDOFF_DO)
     press(eng, log, "d")
@@ -884,7 +900,8 @@ def test_a_switch_to_direct_is_never_held():
     press(eng, log, "b")
     eng.do_set_capabilities(CHROME_CAPS)
     assert eng._direct_delivery is True, "a preedit must never stay up in Chrome"
-    assert timers.live == {}
+    assert eng._direct_mode_switch_source is None
+    assert set(timers.live) == {eng._direct_idle_source}
 
 
 def test_a_switch_without_a_word_in_flight_is_immediate():
@@ -1127,13 +1144,13 @@ def test_super_editing_chord_is_forwarded_without_core_reinterpretation(key):
     assert log.index(("commit", "до")) < log.index(("client", key, SUPER))
 
 
-def test_kill_switch_does_not_trigger_shortcut_delivery():
+def test_literal_switch_preserves_pending_typed_prefix_once():
     steps = [*DO, ("Escape", [("hide", "")], NO_WORD)]
     eng, log, _timers = build_timed(steps, idle_ms=0, handoff=HANDOFF_DO)
     press(eng, log, "d")
     press(eng, log, "o")
     assert press(eng, log, "Escape", SUPER) is True
-    assert commits(log) == []
+    assert commits(log) == ["do"]
     assert "handoff" not in eng._core.events
 
 

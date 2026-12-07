@@ -94,9 +94,9 @@ impl LanguageDetector {
         if total > 0.0 {
             let mut best_idx = 0;
             let mut best_score = self.ema_scores[0];
-            for i in 1..3 {
-                if self.ema_scores[i] > best_score {
-                    best_score = self.ema_scores[i];
+            for (i, &score) in self.ema_scores.iter().enumerate().skip(1) {
+                if score > best_score {
+                    best_score = score;
                     best_idx = i;
                 }
             }
@@ -188,9 +188,9 @@ impl LanguageDetector {
             let total: f64 = self.ema_scores.iter().sum();
             let mut best_idx = 0;
             let mut best_score = self.ema_scores[0];
-            for i in 1..3 {
-                if self.ema_scores[i] > best_score {
-                    best_score = self.ema_scores[i];
+            for (i, &score) in self.ema_scores.iter().enumerate().skip(1) {
+                if score > best_score {
+                    best_score = score;
                     best_idx = i;
                 }
             }
