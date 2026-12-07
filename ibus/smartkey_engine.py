@@ -1606,6 +1606,8 @@ class SmartKeyEngine(IBus.Engine):  # type: ignore[misc]
                 self._direct_end_word()
         self._direct_delivery = direct
         if changed:
+            if direct and self._direct_pending:
+                self._direct_idle_rearm()
             trace = getattr(self, "_trace", None)
             if trace is not None and trace.enabled:
                 trace.emit("delivery", seq=0, mode="direct" if direct else "preedit")

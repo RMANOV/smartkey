@@ -726,6 +726,18 @@ def build_timed(steps=(), idle_ms=800, **kw):
     return eng, log, timers
 
 
+def test_transferred_prefix_obeys_idle_timeout_without_another_key():
+    eng, log, timers = build_timed(
+        [("d", [("composing", "d\x00o")], UNLOCKED)],
+        caps=NATIVE_CAPS, handoff=[("hide", ""), ("commit", "d")],
+    )
+    press(eng, log, "d")
+    assert not timers.live
+    eng.do_set_capabilities(CHROME_CAPS)
+    timers.elapse()
+    assert commits(log) == ["d"]
+
+
 def test_a_pause_types_the_undecided_word_and_keeps_it_open():
     eng, log, timers = build_timed([*DO, *AFTER_DO], handoff=HANDOFF_DO)
     press(eng, log, "d")
@@ -888,7 +900,8 @@ def test_a_switch_to_direct_is_never_held():
     press(eng, log, "b")
     eng.do_set_capabilities(CHROME_CAPS)
     assert eng._direct_delivery is True, "a preedit must never stay up in Chrome"
-    assert timers.live == {}
+    assert eng._direct_mode_switch_source is None
+    assert set(timers.live) == {eng._direct_idle_source}
 
 
 def test_a_switch_without_a_word_in_flight_is_immediate():
